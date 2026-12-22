@@ -1,14 +1,75 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
 <meta name="referrer" content="no-referrer">
-<title>tolab</title>
+<meta name="description" content="tolab — testing local AI agents and open-source models on a 16GB GPU. Real runs, real numbers, no hype.">
+<meta name="color-scheme" content="dark">
+<meta property="og:title" content="tolab">
+<meta property="og:description" content="Testing local AI agents and open-source models on a 16GB GPU. Real runs, real numbers, no hype.">
+<title>tolab — real runs, real numbers, no hype</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<h1>tolab</h1>
-<p>網站建置中，敬請期待。Coming soon.</p>
+<a class="skip-link" href="#content">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="./" aria-label="tolab home"><span class="brand-mark" aria-hidden="true"></span>tolab</a>
+  <nav class="site-nav" aria-label="External links">
+    <a href="https://github.com/Jwto826">GitHub</a>
+    <a href="https://x.com/jwtofxg1">X</a>
+  </nav>
+</header>
+
+<main id="content">
+  <section class="hero" aria-label="Introduction">
+    <p class="eyebrow">16GB GPU · local LLMs · agents</p>
+    <h1>Real runs, real numbers,<br><span class="dim">no hype.</span></h1>
+    <p class="lede">Testing local AI agents and open-source models on a 16GB GPU — benchmark receipts, VRAM notes and teardowns from an RTX 5060 Ti.</p>
+  </section>
+
+  <section class="section" aria-labelledby="projects-heading">
+    <div class="section-head">
+      <h2 id="projects-heading">Projects</h2>
+    </div>
+    <div class="cards">
+      <article class="card">
+        <div class="card-top">
+          <h3><span class="mono-mark" aria-hidden="true">$</span> llama-receipt</h3>
+          <span class="badge">MIT · Python</span>
+        </div>
+        <p>Turn <code>llama-bench</code> output into a checkable benchmark receipt: model SHA-256, GGUF facts, build, GPU/driver, flags, context depth — and check whether two runs are actually comparable.</p>
+        <ul class="tags" aria-label="Topics">
+          <li>llama.cpp</li>
+          <li>llama-bench</li>
+          <li>benchmark</li>
+          <li>zero dependencies</li>
+        </ul>
+        <a class="card-link" href="https://github.com/Jwto826/llama-receipt">github.com/Jwto826/llama-receipt <span class="arrow" aria-hidden="true">→</span></a>
+      </article>
+
+      <article class="card card-soon">
+        <div class="card-top">
+          <h3>StreamOperator_v6</h3>
+          <span class="badge badge-soon">Coming soon</span>
+        </div>
+        <p>Technical report on a local streaming computer-use agent on a 16GB GPU. Notes and numbers are being put together.</p>
+        <p class="card-note" lang="zh-Hant">技術報告整理中，完成後會放在這裡。</p>
+      </article>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <p>tolab · jwto</p>
+  <p class="footer-links">
+    <a href="https://github.com/Jwto826">github.com/Jwto826</a>
+    <span aria-hidden="true">·</span>
+    <a href="https://x.com/jwtofxg1">@jwtofxg1</a>
+  </p>
+</footer>
 </body>
 </html>
