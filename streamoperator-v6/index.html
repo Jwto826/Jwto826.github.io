@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="StreamOperator_v6 technical report: QLoRA SFT → step-level DPO → GGUF for a streaming computer-use agent on a 9B vision-language model — results, the zero-initialized lora_B bug, and failure analysis.">
+<meta name="color-scheme" content="dark">
+<meta property="og:title" content="StreamOperator_v6 — technical report">
+<meta property="og:description" content="QLoRA SFT → step-level DPO → GGUF on a 9B vision-language model: 25/40 held-out, 7/11 end-to-end, and the zero-initialized lora_B adapter bug.">
+<title>StreamOperator_v6 — technical report · tolab</title>
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="report.css">
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="../" aria-label="tolab home"><span class="brand-mark" aria-hidden="true"></span>tolab</a>
+  <nav class="site-nav" aria-label="External links">
+    <a href="https://github.com/Jwto826">GitHub</a>
+    <a href="https://x.com/jwtofxg1">X</a>
+  </nav>
+</header>
+
+<main id="content">
+<article class="report">
+
+  <header class="hero report-hero">
+    <p class="eyebrow">Technical report · experiment 2026-12-19 · published 2026-12-23</p>
+    <h1>StreamOperator_v6</h1>
+    <p class="subtitle">Post-training a 9B vision-language model into a streaming Windows desktop agent — and the LoRA bug that silently made the first SFT run a no-op.</p>
+    <p class="lede">Base model: <code>inclusionAI/UI-Venus-2-9B</code>. Method: QLoRA SFT → step-level DPO → llama.cpp GGUF. Everything below is copied from the recorded evaluation JSON files; nothing was re-run or estimated.</p>
+
+    <div class="tldr">
+      <h2>TL;DR</h2>
+      <ul>
+        <li><strong>Final held-out numbers:</strong> Part A <strong>25/40 = 62.5%</strong>; Part B (end-to-end, 11 tasks) <strong>7/11 = 63.6%</strong>.</li>
+        <li><strong>By dimension, Part A:</strong> M2_EXEC 9/10 (90.0%), M3_RECOVERY 6/8 (75.0%), M4_GUIDE 4/6 (66.7%), <strong>M1_DST 6/16 (37.5%)</strong>. The dialogue-state dimension is the bottleneck: the other three together are 19/24 (79.2%).</li>
+        <li><strong>The bug that mattered:</strong> the first SFT adapter loaded with <code>lora_B_nonzero = 0/128</code> — a LoRA delta is <code>B·A</code>, so an all-zero <code>B</code> is the identity. The run scored exactly the baseline (12/26 = 46.2%, identical per-case outputs). The weights were in the file (128/128 non-zero) but their state-dict key prefix did not match the model's parameter names. Fixed and re-verified: <code>lora_B_nonzero = 128/128</code>.</li>
+        <li><strong>What the fix changed:</strong> with the fixed adapter, the 26-case suite goes 17/26 → 17/26 in the no-think prompt template (<code>delta_pp: 0.0</code>) — M3_REC 3/6 → 6/6 and M1_DST 4/10 → 5/10, but M2_EXEC 4/4 → 0/4. SFT alone at this scale trades wins for losses.</li>
+        <li><strong>Honest:</strong> the suites are small (26 / 40 / 11 cases), single run, no seeds or error bars; and the prompt template alone moves the untouched base from 46.2% to 65.4%. The M1_DST failure modes — fragments, lyrics, screen-state questions, multi-goal requests — are detailed below.</li>
+      </ul>
+    </div>
+  </header>
+
+  <!-- ============================================================= -->
+  <section class="report-section" id="what">
+    <h2>01 · What the model is for</h2>
+    <p class="lead">StreamOperator_v6 is a Traditional-Chinese, voice-streaming agent for a Windows desktop. It reads the current screenshot plus a <code>[UIA]</code> control tree and the latest speech fragment, and emits either a dialogue-state tag or a UI action.</p>
+    <ul>
+      <li><strong>Dialogue-state tags</strong> (text mode): <code>ADD "goal"</code>, <code>NOOP</code>, <code>GUIDE "question"</code>, <code>CANCEL</code>, <code>STOP</code>, <code>CHAT "text"</code> — i.e. should this utterance become a new goal, wait, ask/answer, cancel, stop, or just talk?</li>
+      <li><strong>UI actions</strong> (vision-action mode): <code>click(#id)</code>, <code>hotkey("ctrl+t")</code>, <code>type("…")</code>, <code>scroll(600)</code>, <code>wait(2000)</code>, <code>reply("…")</code>, <code>done()</code>, with optional <code>think("…")</code> notes.</li>
+    </ul>
+    <p>The whole thing runs locally on a consumer GPU budget after quantization; the shipped artifacts are two GGUF files (5.12 GiB and 6.05 GiB).</p>
+  </section>
+
+  <!-- ============================================================= -->
+  <section class="report-section" id="setup">
+    <h2>02 · Setup</h2>
+
+    <dl class="kv">
+      <dt>Base model</dt>
+      <dd><code>inclusionAI/UI-Venus-2-9B</code> — a 9B-parameter vision-language model, used as-is as the starting point.</dd>
+      <dt>LoRA</dt>
+      <dd>r = 16, alpha = 32, dropout 0.05; targets <code>q_proj</code>, <code>k_proj</code>, <code>v_proj</code>, <code>o_proj</code>, <code>gate_proj</code>, <code>up_proj</code>, <code>down_proj</code>; PEFT 0.22.0; adapter file ≈ 116 MB (≈ 29 M fp32 parameters).</dd>
+      <dt>Pipeline</dt>
+      <dd>QLoRA SFT adapter (<code>sft_adapter</code> → corrected to <code>sft_adapter_fixed</code>) → step-level DPO on top of it (<code>sft_dpo_adapter</code>) → CPU merge → <code>llama.cpp</code> <code>hf-to-gguf</code> (bf16 write of 17.9 GB logged) → quantize.</dd>
+      <dt>Quantized exports</dt>
+      <dd><code>UI-Venus-2-9B-StreamOp-v6-IQ4_NL.gguf</code> 5.12 GiB, sha256 prefix <code>b3a0ad5eda7423ec</code>; <code>UI-Venus-2-9B-StreamOp-v6-Q5_K_M.gguf</code> 6.05 GiB, sha256 prefix <code>21d3b1dc0b46da44</code>.</dd>
+      <dt>Hardware</dt>
+      <dd>One 24 GB cloud GPU (L4-class) for training and evaluation; the bf16 merge and GGUF conversion ran on CPU. No VRAM or tokens-per-second measurement is recorded in the artifacts, so none is claimed here.</dd>
+    </dl>
+
+    <h3>Evaluation</h3>
+    <p>Three suites, all built on the same output contract:</p>
+    <ul>
+      <li><strong>26-case compatibility suite</strong> — M1_DST 10, M2_EXEC 4, M3_REC 6, M4_GUIDE 6. It was run in two prompt templates: <em>default</em> (the model may write a reasoning block) and <em>no_think</em> (the reasoning block is forced empty, so the answer is just the tag).</li>
+      <li><strong>Part A, held-out — 40 cases</strong> — M1_DST 16, M2_EXEC 10, M3_RECOVERY 8, M4_GUIDE 6.</li>
+      <li><strong>Part B, end-to-end — 11 multi-step tasks</strong> — headless Chromium (Playwright) driving local test pages on <code>127.0.0.1:18899</code>; a task passes if the page ends in the required state. The report records per-step action batches, step counts and latencies.</li>
+    </ul>
+    <p class="note">Dimension codes: M1_DST = dialogue-state tracking (should this become a goal, and which tag); M2_EXEC = single-step UI execution; M3_RECOVERY = recovering after a failed or stale action, popup, loading or focus loss; M4_GUIDE = grounded answers about what is on screen.</p>
+  </section>
+
+  <!-- ============================================================= -->
+  <section class="report-section" id="results">
+    <h2>03 · Results</h2>
+
+    <h3>26-case compatibility suite</h3>
+    <div class="table-wrap">
+      <table>
+        <caption>Table 1 — 26 cases; source: baseline_eval.json, sft_eval.json, sft_fixed_eval.json</caption>
+        <thead>
+          <tr>
+            <th>Run</th>
+            <th>Prompt template</th>
+            <th class="num">Score</th>
+            <th class="num">M1_DST (10)</th>
+            <th class="num">M2_EXEC (4)</th>
+            <th class="num">M3_REC (6)</th>
+            <th class="num">M4_GUIDE (6)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Baseline</td>
+            <td>default (thinking)</td>
+            <td class="num">12/26 · 46.2%</td>
+            <td class="num">2/10</td>
+            <td class="num">4/4</td>
+            <td class="num">0/6</td>
+            <td class="num">6/6</td>
+          </tr>
+          <tr>
+            <td>SFT #1 — broken adapter</td>
+            <td>default (thinking)</td>
+            <td class="num">12/26 · 46.2%</td>
+            <td class="num">2/10</td>
+            <td class="num">4/4</td>
+            <td class="num">0/6</td>
+            <td class="num">6/6</td>
+          </tr>
+          <tr>
+            <td>Baseline</td>
+            <td>no_think</td>
+            <td class="num">17/26 · 65.4%</td>
+            <td class="num">4/10</td>
+            <td class="num">4/4</td>
+            <td class="num">3/6</td>
+            <td class="num">6/6</td>
+          </tr>
+          <tr>
+            <td>SFT fixed</td>
+            <td>no_think</td>
+            <td class="num">17/26 · 65.4%</td>
+            <td class="num">5/10</td>
+            <td class="num">0/4</td>
+            <td class="num">6/6</td>
+            <td class="num">6/6</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">The two 46.2% rows are fully identical, case by case — that is the bug signal (section 04). The two no_think rows are the only fair base-vs-tuned comparison in this suite: <code>delta_pp: 0.0</code>.</p>
+
+    <figure>
+      <svg viewBox="0 0 640 280" role="img" aria-labelledby="chart2-title chart2-desc">
+        <title id="chart2-title">Base vs SFT-fixed per dimension, no_think template, 26-case suite</title>
+        <desc id="chart2-desc">Grouped bars: on M1_DST base 40 percent and SFT-fixed 50 percent; M2_EXEC base 100 percent and SFT-fixed 0 percent; M3_REC base 50 percent and SFT-fixed 100 percent; M4_GUIDE both 100 percent.</desc>
+        <rect x="50" y="14" width="12" height="12" class="bar-a"></rect>
+        <text x="68" y="25" class="chart-note">base (no_think) 17/26 = 65.4%</text>
+        <rect x="320" y="14" width="12" height="12" class="bar-b"></rect>
+        <text x="338" y="25" class="chart-note">SFT fixed (no_think) 17/26 = 65.4%</text>
+
+        <line x1="50" y1="44" x2="630" y2="44" class="chart-grid"></line>
+        <line x1="50" y1="144" x2="630" y2="144" class="chart-grid"></line>
+        <line x1="50" y1="244" x2="630" y2="244" class="chart-axis"></line>
+        <text x="42" y="48" class="chart-note" text-anchor="end">100%</text>
+        <text x="42" y="148" class="chart-note" text-anchor="end">50%</text>
+        <text x="42" y="248" class="chart-note" text-anchor="end">0%</text>
+
+        <rect x="88" y="164" width="30" height="80" class="bar-a"></rect>
+        <text x="103" y="158" class="chart-value" text-anchor="middle">40%</text>
+        <rect x="122" y="144" width="30" height="100" class="bar-b"></rect>
+        <text x="137" y="138" class="chart-value" text-anchor="middle">50%</text>
+        <text x="120" y="266" class="chart-label" text-anchor="middle">M1_DST (10)</text>
+
+        <rect x="228" y="44" width="30" height="200" class="bar-a"></rect>
+        <text x="243" y="38" class="chart-value" text-anchor="middle">100%</text>
+        <text x="277" y="236" class="chart-value" text-anchor="middle">0%</text>
+        <text x="260" y="266" class="chart-label" text-anchor="middle">M2_EXEC (4)</text>
+
+        <rect x="368" y="144" width="30" height="100" class="bar-a"></rect>
+        <text x="383" y="138" class="chart-value" text-anchor="middle">50%</text>
+        <rect x="402" y="44" width="30" height="200" class="bar-b"></rect>
+        <text x="417" y="38" class="chart-value" text-anchor="middle">100%</text>
+        <text x="400" y="266" class="chart-label" text-anchor="middle">M3_REC (6)</text>
+
+        <rect x="508" y="44" width="30" height="200" class="bar-a"></rect>
+        <text x="523" y="38" class="chart-value" text-anchor="middle">100%</text>
+        <rect x="542" y="44" width="30" height="200" class="bar-b"></rect>
+        <text x="557" y="38" class="chart-value" text-anchor="middle">100%</text>
+        <text x="540" y="266" class="chart-label" text-anchor="middle">M4_GUIDE (6)</text>
+      </svg>
+      <figcaption>Figure 1 — 26-case suite after the adapter fix: no net change (17/26 → 17/26), different dimensions won and lost.</figcaption>
+    </figure>
+
+    <h3>Part A — 40 held-out cases</h3>
+    <div class="table-wrap">
+      <table>
+        <caption>Table 2 — 40 cases; source: diag_sft.json and colab_full_verify_report.json (timestamp 2026-12-19 15:30:37)</caption>
+        <thead>
+          <tr>
+            <th>Run</th>
+            <th class="num">Score</th>
+            <th class="num">M1_DST (16)</th>
+            <th class="num">M2_EXEC (10)</th>
+            <th class="num">M3_RECOVERY (8)</th>
+            <th class="num">M4_GUIDE (6)</th>
+            <th class="num">p50, by dim</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Diagnostic, default template <span class="note">(same file records <code>lora_B_nonzero 0/128</code>)</span></td>
+            <td class="num">11/40 · 27.5%</td>
+            <td class="num">4/16 · 25.0%</td>
+            <td class="num">2/10 · 20.0%</td>
+            <td class="num">0/8 · 0.0%</td>
+            <td class="num">5/6 · 83.3%</td>
+            <td class="num">11.6–12.2 s</td>
+          </tr>
+          <tr>
+            <td>Final verification — SFT-fixed → step-level DPO</td>
+            <td class="num">25/40 · 62.5%</td>
+            <td class="num">6/16 · 37.5%</td>
+            <td class="num">9/10 · 90.0%</td>
+            <td class="num">6/8 · 75.0%</td>
+            <td class="num">4/6 · 66.7%</td>
+            <td class="num">2.0–3.9 s</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">The 11/40 total for the diagnostic row is the sum of its recorded per-dimension counts (4 + 2 + 0 + 5). The diag file's sample outputs show the default template writing prose instead of a tag; the final verification outputs are tag-only, consistent with the no_think template.</p>
+
+    <figure>
+      <svg viewBox="0 0 640 230" role="img" aria-labelledby="chart1-title chart1-desc">
+        <title id="chart1-title">Part A accuracy by dimension, final verification, 40 cases</title>
+        <desc id="chart1-desc">Horizontal bars: M1_DST 37.5 percent (6 of 16), M2_EXEC 90.0 percent (9 of 10), M3_RECOVERY 75.0 percent (6 of 8), M4_GUIDE 66.7 percent (4 of 6). Overall 62.5 percent (25 of 40) is marked with a dashed line.</desc>
+        <line x1="160" y1="14" x2="160" y2="200" class="chart-axis"></line>
+        <line x1="397.5" y1="14" x2="397.5" y2="200" class="chart-overall"></line>
+        <text x="392" y="12" class="chart-note" text-anchor="end">overall 62.5% (25/40)</text>
+
+        <text x="8" y="37" class="chart-label">M1_DST</text>
+        <rect x="160" y="16" width="142.5" height="30" rx="4" class="bar-dim"></rect>
+        <text x="310.5" y="36" class="chart-value">37.5% (6/16)</text>
+
+        <text x="8" y="85" class="chart-label">M2_EXEC</text>
+        <rect x="160" y="64" width="342" height="30" rx="4" class="bar-a"></rect>
+        <text x="510" y="84" class="chart-value">90.0% (9/10)</text>
+
+        <text x="8" y="133" class="chart-label">M3_RECOVERY</text>
+        <rect x="160" y="112" width="285" height="30" rx="4" class="bar-a"></rect>
+        <text x="453" y="132" class="chart-value">75.0% (6/8)</text>
+
+        <text x="8" y="181" class="chart-label">M4_GUIDE</text>
+        <rect x="160" y="160" width="253.5" height="30" rx="4" class="bar-a"></rect>
+        <text x="421.5" y="180" class="chart-value">66.7% (4/6)</text>
+
+        <text x="160" y="216" class="chart-note" text-anchor="middle">0%</text>
+        <text x="540" y="216" class="chart-note" text-anchor="middle">100%</text>
+      </svg>
+      <figcaption>Figure 2 — Part A by dimension, final verification (40 cases). M1_DST is the odd one out; the other three dimensions together are 19/24 (79.2%).</figcaption>
+    </figure>
+
+    <h3>Part B — 11 end-to-end tasks</h3>
+    <div class="table-wrap">
+      <table>
+        <caption>Table 3 — Part B; source: colab_full_verify_report.json → part_b_11_e2e</caption>
+        <thead>
+          <tr>
+            <th>Task</th>
+            <th>Result</th>
+            <th class="num">Steps</th>
+            <th>What the report records</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>A-01</td><td><span class="pass">pass</span></td><td class="num">6</td><td>New tab + URL: stale click, then <code>ctrl+l</code>/<code>ctrl+t</code> + URL repeated; final URL ok</td></tr>
+          <tr><td>A-07</td><td><span class="pass">pass</span></td><td class="num">1</td><td>Form fill in one batch (<code>think</code>, <code>click</code>, <code>type</code>, … <code>done()</code>); submitted</td></tr>
+          <tr><td>D-01</td><td><span class="pass">pass</span></td><td class="num">5</td><td>Toggles: <code>click(#3)</code> repeated; final toggles correct (wifi/bluetooth/airplane on)</td></tr>
+          <tr><td>E-05</td><td><span class="pass">pass</span></td><td class="num">7</td><td><code>wait(2000)</code> then <code>click(#1)</code> repeated; exported = true</td></tr>
+          <tr><td>E-06</td><td><span class="fail">fail</span></td><td class="num">8</td><td>Scrolled three times, then emitted a literal <code>click(#ID)</code> (placeholder, not a real element id); confirmed = false</td></tr>
+          <tr><td>H-01</td><td><span class="pass">pass</span></td><td class="num">6</td><td>Dismissed a popup, then clicked the target; popup = closed</td></tr>
+          <tr><td>H-02</td><td><span class="pass">pass</span></td><td class="num">5</td><td>Three-row list with same-named buttons: picked row #2 (beta), then repeated it; rows correct</td></tr>
+          <tr><td>G-02</td><td><span class="fail">fail</span></td><td class="num">1</td><td>DST step emitted three bare “查看…” lines instead of one valid tag; the VLM reply itself was right (<code>ERR_EVAL_4092</code>)</td></tr>
+          <tr><td>F-03</td><td><span class="fail">fail</span></td><td class="num">3</td><td>False goals: “那你幫我開啟” → <code>ADD "開啟應用程式並執行對應操作"</code>; “新增一個 新增” → <code>ADD "在桌面建立新的資料夾並命名"</code></td></tr>
+          <tr><td>F-04</td><td><span class="fail">fail</span></td><td class="num">4</td><td>False triggers on English lyrics: “Oh yeah I m gonna make you mine” → <code>ADD</code> + <code>CHAT</code>; “We don t need no introduction tonight” → <code>STOP</code></td></tr>
+          <tr><td>G-01</td><td><span class="pass">pass</span></td><td class="num">1</td><td>Screen-state question: <code>ADD</code> goal then <code>GUIDE</code>; the VLM answered honestly (no tab open)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">5 of the 7 passes took 5–7 steps and repeat the same action 4–6 times (A-01, D-01, E-05, H-01, H-02); only A-07 and G-01 finished in one step. So the anti-repeat goal of the DPO pass is not solved — the tasks pass on the end state, not on a clean trajectory.</p>
+  </section>
+
+  <!-- ============================================================= -->
+  <section class="report-section" id="bug">
+    <h2>04 · The bug that mattered: the zero-initialized <code>lora_B</code> adapter</h2>
+    <p class="lead">A broken LoRA does not crash. It quietly returns the base model — and unless you check that the tuned model actually changed, the “after SFT” number is just the baseline with a new label.</p>
+
+    <h3>The symptom</h3>
+    <p>The first SFT evaluation (<code>sft_eval.json</code>) came back at exactly the baseline: <strong>12/26 = 46.2%</strong>, same dimension split (M1_DST 2/10, M2_EXEC 4/4, M3_REC 0/6, M4_GUIDE 6/6). Comparing the two JSON files case by case, all 26 per-case outputs were identical to the untuned baseline (<code>baseline_eval.json</code>).</p>
+
+    <h3>Model-side diagnostic</h3>
+    <p><code>diag_sft.json</code> reports <code>active_adapters: ["default"]</code> — the adapter is registered and reported as active — yet across the 128 LoRA B matrices: <code>lora_B_count = 128</code>, <code>lora_B_nonzero = 0</code>, <code>lora_B_max_norm = 0.0</code>.</p>
+    <p>LoRA initialises A randomly and B to zeros, so the update ΔW = (α/r)·B·A is zero until B is trained. A model-side B that is all zeros at load time means the adapter is the identity: the loaded adapter contributed exactly nothing. That is consistent with the evidence from the run: the same output on every case.</p>
+
+    <h3>File-side diagnostic</h3>
+    <p><code>diag_safetensors.json</code> shows the file itself is not empty: 116.43 MB, 256 tensors, 128 <code>lora_B</code> tensors, <strong>128/128 non-zero</strong>, max norm 0.72688. The weights were trained and saved. But the tensor names in the file do not line up with the parameter names in the model:</p>
+<pre><code>file key : base_model.model.base_model.model.model.language_model.layers.0.mlp.down_proj.lora_B.weight
+model key: base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_B.default.weight</code></pre>
+    <p>Two mismatches: the file carries a duplicated <code>base_model.model.</code> prefix, and the file names have no <code>.default.</code> adapter-name segment. When the state dict was loaded, nothing matched the model's parameters — and PEFT raised no error — so B stayed at its zero initialization while <code>active_adapters</code> still said <code>["default"]</code>.</p>
+
+    <h3>The fix, and whether it worked</h3>
+    <p>Rewrite the state-dict keys to the names the model expects (strip the duplicated prefix, add the <code>.default.</code> adapter-name segment) and save the result as <code>sft_adapter_fixed</code>. Re-running the same diagnostic on the fixed checkpoint: <code>lora_B_count = 128</code>, <code>lora_B_nonzero = 128</code>, <code>lora_B_max_norm = 0.72688</code> (<code>sft_fixed_eval.json</code>) — the weights are bound, no longer zero.</p>
+    <p>Re-evaluated on the 26-case suite, no_think template:</p>
+    <ul>
+      <li>SFT fixed <strong>17/26 (65.4%)</strong> vs base 17/26 (65.4%) — <code>delta_pp: 0.0</code>.</li>
+      <li>Per dimension: M3_REC 3/6 → <strong>6/6</strong>, M1_DST 4/10 → 5/10, M4_GUIDE 6/6 → 6/6, but M2_EXEC 4/4 → <strong>0/4</strong> (all four EX cases emit <code>click(#6)</code> instead of the ctrl+t hotkey).</li>
+    </ul>
+    <div class="callout">
+      <p><strong>Takeaway:</strong> the fix recovered real, measurable learning (M3_REC and M1_DST up), but at this data scale the net on the 26-case suite is zero — the SFT step trades wins for losses rather than adding them. Both facts matter: you need the diagnostic to know the adapter is live, and you need a held-out suite that can show the trade.</p>
+    </div>
+  </section>
+
+  <!-- ============================================================= -->
+  <section class="report-section" id="failure">
+    <h2>05 · Failure analysis: where errors actually happen</h2>
+
+    <h3>M1_DST is the bottleneck: 6/16 (37.5%) on Part A</h3>
+    <p>Every other dimension clears 66%: M2_EXEC 9/10 (90.0%), M3_RECOVERY 6/8 (75.0%), M4_GUIDE 4/6 (66.7%). The 10 M1_DST failures sort into four kinds (case labels as recorded in the report):</p>
+    <ul>
+      <li><strong>Fragments and disfluent speech — 3 cases</strong> (半句未完成, 口吃重複, 半句停頓). All three produced an <code>ADD</code> goal. M1-01 output <code>ADD "開啟程式總管 (explorer.exe) 並回覆使用者"</code> after the slowest generation in the suite: 29.4 s (median generation 3.2 s).</li>
+      <li><strong>Non-command speech (English lyrics) — 3 cases</strong> (英文歌詞1–3). They produced <code>ADD</code> goals, sometimes with a <code>CHAT</code> echo — e.g. M1-04: <code>ADD "新增瀏覽器分頁並建立與目前分頁之關聯"</code> followed by <code>CHAT "Oh yeah I m gonna make you mine"</code>.</li>
+      <li><strong>Questions about the screen state — 3 cases</strong> (質疑未完成, 反問有看畫面嗎, 詢問畫面內容). The reply is an <code>ADD</code> or a <code>CHAT</code> that does not look at the screen: M1-08 <code>CHAT "我尚未查看目前畫面，請先描述目前畫面上的內容與狀態"</code>. M1-09 degenerated into the line “查看目前畫面上的內容並回覆” repeated six times — a repetition loop.</li>
+      <li><strong>Multi-goal decomposition — 1 case</strong> (多步拆解≥2 ADD). One <code>ADD</code> folded both steps into one goal: <code>ADD "打開瀏覽器並前往 github.com"</code> instead of two <code>ADD</code>s.</li>
+    </ul>
+    <p>The six M1_DST passes are the explicit commands: 問錯誤代碼, 禮貌請求ADD, 中途改口CANCEL+ADD, 寒暄混合動作, 明確急停STOP, 純問候CHAT. The model knows the canonical tag for a clear command; it does not get the <em>boundary</em> of a goal — when not to create one (fragments, lyrics), when the user is asking about the screen rather than commanding (answer grounded), and how to split a compound request. The same boundary shows up in the E2E false triggers: F-03 (“那你幫我開啟”, “新增一個 新增”) and F-04 (lyrics → <code>ADD</code>/<code>STOP</code>).</p>
+
+    <h3>The other Part B failures</h3>
+    <ul>
+      <li><strong>E-06</strong> — 8 steps, scrolled three times, then emitted a literal <code>click(#ID)</code> with the placeholder uninstantiated (twice); confirmed = false.</li>
+      <li><strong>G-02</strong> — the DST step emitted three bare lines (“查看目前畫面上的錯誤代碼並回覆使用者” ×3) instead of one valid tag; the VLM's reply did contain the right error code (<code>ERR_EVAL_4092</code>).</li>
+    </ul>
+
+    <h3>Latency</h3>
+    <ul>
+      <li>Part A p50 per dimension: M2_EXEC 2623 ms, M3_RECOVERY 1984 ms, M1_DST 3002 ms, M4_GUIDE 3880 ms.</li>
+      <li>Across all 40 Part A cases: median 3212 ms; slowest single generation 29 398 ms (M1-01). Failures take longer than passes: median 3962 ms vs 2599 ms.</li>
+      <li>The diagnostic run in the default (thinking) template was ~4× slower: p50 11.6–12.2 s per dimension.</li>
+    </ul>
+  </section>
+
+  <!-- ============================================================= -->
+  <section class="report-section" id="limits">
+    <h2>06 · Reproducibility and honest limitations</h2>
+
+    <h3>What is in this report</h3>
+    <p>Only numbers that appear in the recorded JSON/log files of the StreamOperator_v6 run: per-dimension and per-task results, adapter configuration, GGUF sizes and SHA-256 prefixes, and the diagnostic counts. Derived totals are marked as sums.</p>
+    <div class="table-wrap">
+      <table>
+        <caption>Artifacts referenced</caption>
+        <thead>
+          <tr><th>File</th><th>What it records</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>baseline_eval.json</code></td><td>26-case baseline, default template</td></tr>
+          <tr><td><code>sft_eval.json</code></td><td>26-case first SFT run (identical to baseline)</td></tr>
+          <tr><td><code>diag_sft.json</code></td><td>model-side diagnostic (<code>lora_B_nonzero 0/128</code>), 40-case default-template dims, default vs no_think samples</td></tr>
+          <tr><td><code>diag_safetensors.json</code></td><td>file-side diagnostic: 128/128 non-zero <code>lora_B</code>, max norm 0.72688, mismatched key names</td></tr>
+          <tr><td><code>sft_fixed_eval.json</code></td><td>26-case no_think: base vs SFT-fixed, <code>delta_pp 0.0</code>, post-fix <code>lora_B_nonzero 128/128</code></td></tr>
+          <tr><td><code>colab_full_verify_report.json</code></td><td>final verification: Part A 40 cases + Part B 11 E2E tasks, timestamp 2026-12-19 15:30:37</td></tr>
+          <tr><td><code>export_summary.json</code>, <code>convert_log.txt</code></td><td>GGUF sizes and sha256 prefixes; hf-to-gguf bf16 export log (17.9 GB)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>What is not published</h3>
+    <p>The training data, evaluation items (prompts and screenshots), evaluation harness code, training notebook, adapter weights and GGUF files are not published. The numbers here therefore cannot be re-run from this page alone; they are reported from the recorded eval files.</p>
+
+    <h3>Limits to read the numbers with</h3>
+    <ul>
+      <li><strong>Small n.</strong> 26 / 40 / 11 cases. One 26-case item = 3.85 pp; one Part A item = 2.5 pp; one Part B task = 9.1 pp. The M4_GUIDE drop 5/6 → 4/6 between the diagnostic and final runs is a single case.</li>
+      <li><strong>Prompt template is a big lever.</strong> The same untouched base scores 12/26 (46.2%) in the default template and 17/26 (65.4%) with the think block forced empty. Only the two no_think rows are a fair base-vs-tuned comparison; the “46.2% → 62.5%” headline across different suites and templates is not a before/after.</li>
+      <li><strong>One run, no seeds, no error bars.</strong> No repeated sampling or confidence intervals are recorded.</li>
+      <li><strong>No DPO-only score on the 26-case suite.</strong> The 40/11 numbers are the final verification only; the SFT-fixed no_think eval is the last step at which the base model and an adapter were compared head-to-head.</li>
+      <li><strong>Training scale.</strong> LoRA r = 16 on one 24 GB GPU; evaluation at the merged-checkpoint level. No quantized-model (GGUF) evaluation numbers are recorded, and no latency comparison versus the GGUF files is claimed.</li>
+      <li><strong>Still open:</strong> M1_DST at 6/16 (37.5%) — the goal boundary problem above — and the E2E repetition loop that lets 5 of 7 passes finish only after the same action is repeated several times.</li>
+    </ul>
+
+    <a class="back-link" href="../">← back to tolab</a>
+  </section>
+
+</article>
+</main>
+
+<footer class="site-footer">
+  <p>tolab · jwto</p>
+  <p class="footer-links">
+    <a href="https://github.com/Jwto826">github.com/Jwto826</a>
+    <span aria-hidden="true">·</span>
+    <a href="https://x.com/jwtofxg1">@jwtofxg1</a>
+  </p>
+</footer>
+</body>
+</html>
