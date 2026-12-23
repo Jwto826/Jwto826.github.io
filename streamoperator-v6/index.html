@@ -332,7 +332,7 @@ model key: base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_B.d
 
     <h3>The other Part B failures</h3>
     <ul>
-      <li><strong>E-06</strong> — 8 steps, scrolled three times, then emitted a literal <code>click(#ID)</code> with the placeholder uninstantiated (twice); confirmed = false.</li>
+      <li><strong>E-06</strong> — 8 steps, scrolled three times, then emitted a literal <code>click(#ID)</code> with the placeholder uninstantiated (4 times: steps 4, 6, 7, 8); confirmed = false.</li>
       <li><strong>G-02</strong> — the DST step emitted three bare lines (“查看目前畫面上的錯誤代碼並回覆使用者” ×3) instead of one valid tag; the VLM's reply did contain the right error code (<code>ERR_EVAL_4092</code>).</li>
     </ul>
 

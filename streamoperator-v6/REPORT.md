@@ -150,7 +150,7 @@ The six M1_DST passes are the explicit commands: 問錯誤代碼, 禮貌請求AD
 
 ### The other Part B failures
 
-- **E-06** — 8 steps, scrolled three times, then emitted a literal `click(#ID)` with the placeholder uninstantiated (twice); confirmed = false.
+- **E-06** — 8 steps, scrolled three times, then emitted a literal `click(#ID)` with the placeholder uninstantiated (4 times: steps 4, 6, 7, 8); confirmed = false.
 - **G-02** — the DST step emitted three bare lines ("查看目前畫面上的錯誤代碼並回覆使用者" ×3) instead of one valid tag; the VLM's reply did contain the right error code (`ERR_EVAL_4092`).
 
 ### Latency
